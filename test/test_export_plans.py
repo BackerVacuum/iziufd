@@ -1,0 +1,335 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""Every export allocates exactly the buffers its plan lists.
+
+An export's plan (``_export_plan``) enumerates the buffers it builds: boxed
+objects, pointer arrays, masks and their inverses, source and converted cells,
+output arrays and the buffers pandas builds from them. The export admits the
+plan's peak, then allocates those buffers in the order the plan lists them, and
+refuses any other. The catalog of exports with a plan (``_export_catalog``)
+generates the property test below: each export runs on every column kind (the
+narrow int32 and float32 included), with no, some and only missing cells, with
+and without ``na_value``, in a fresh process on input it owns in anonymous
+memory, and its interval peak (``test.export_peak_measurement``) is held to the
+plan (``within_plan``). A plan raises exactly when its export does.
+"""
+
+import itertools
+import json
+import sys
+import textwrap
+
+import pytest
+
+import volas
+
+from .export_peak_measurement import required_interval_peak, run_child, run_measuring_child
+from .test_series_admission_plans import within_plan
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="measures the macOS or Linux footprint")
+
+ROWS = 2_000_000
+
+# The statement each catalog export runs on its owner ``o``, with the keyword
+# arguments ``kw`` (``na_value`` when the case fills); the exports that take a
+# fill; and the arguments the plan of each takes beside the fill.
+STATEMENTS = {
+    ("Series", "to_list"): "o.to_list()",
+    ("Series", "items"): "o.items()",
+    ("Series", "to_dict"): "o.to_dict()",
+    ("Series", "to_numpy"): "o.to_numpy(**kw)",
+    ("Series", "to_numpy_object"): "o.to_numpy(dtype='object', **kw)",
+    ("Series", "index"): "o.index",
+    ("Series", "to_numpy_dtype"): "o.to_numpy(dtype=DTYPE, **kw)",
+    ("Series", "to_pandas"): "o.to_pandas()",
+    ("Series", "to_pandas_nullable"): "o.to_pandas(dtype_backend='numpy_nullable')",
+    ("DataFrame", "to_numpy"): "o.to_numpy(**kw)",
+    ("DataFrame", "to_numpy_object"): "o.to_numpy(dtype='object', **kw)",
+    ("DataFrame", "index"): "o.index",
+    ("DataFrame", "exec"): "o.exec('x', **kw)",
+    ("DataFrame", "exec_object"): "o.exec('x', dtype='object', **kw)",
+    ("DataFrame", "to_numpy_dtype"): "o.to_numpy(dtype=DTYPE, **kw)",
+    ("DataFrame", "exec_dtype"): "o.exec('x', dtype=DTYPE, **kw)",
+    ("DataFrame", "to_pandas"): "o.to_pandas()",
+    ("DataFrame", "to_pandas_nullable"): "o.to_pandas(dtype_backend='numpy_nullable')",
+    ("Row", "to_numpy"): "o.to_numpy()",
+    ("Row", "to_dict"): "o.to_dict()",
+}
+FILLED = {"to_numpy", "to_numpy_object", "exec", "exec_object", "to_numpy_dtype", "exec_dtype"}
+PLAN_ARGUMENTS = {"exec": {"directive": "x"}, "exec_object": {"directive": "x"}, "exec_dtype": {"directive": "x"}}
+# The exports converting to an explicit dtype, and the dtype each case of a
+# kind converts to: a narrower or wider number, a native float64, a sized
+# integer for bools, fixed-width Unicode for text and a coarser datetime unit.
+TYPED = {"to_numpy_dtype", "exec_dtype"}
+DTYPES = {
+    "float": "float32", "float32": "float64", "int": "int32", "int32": "int64",
+    "bool": "int8", "text": "U", "datetime": "datetime64[s]", "mixed": "U",
+}
+
+# Each kind's cells (an expression of the row ``i``, as a NumPy array of
+# ``N`` rows), its Arrow type, and the fill a case passes as ``na_value``.
+KINDS = {
+    "float": ("np.arange(N) * 0.5", "pa.float64()", "0.0"),
+    "float32": ("np.arange(N, dtype=np.float32) * np.float32(0.5)", "pa.float32()", "0.0"),
+    "int": ("np.arange(N) + (1 << 30)", "pa.int64()", "0"),
+    "int32": ("np.arange(N, dtype=np.int32) + (1 << 20)", "pa.int32()", "0"),
+    "bool": ("np.arange(N) % 3 == 0", "pa.bool_()", "False"),
+    "text": ("np.array(['%040d' % i for i in range(N)], dtype=object)", "pa.string()", "''"),
+    "datetime": ("np.arange(N) * 1_000_000_007", "pa.timestamp('ns')", "np.datetime64(0, 'ns')"),
+}
+# A bool cell takes a byte where a number takes eight (a narrow number four), so
+# a bool or narrow table has more rows: each of its buffers is then past the
+# allocator's medium blocks, which it serves from regions it may keep resident
+# when freed.
+ROWS_OF = {"bool": 10_000_000, "int32": 4_000_000, "float32": 4_000_000}
+# A frame of mixed columns: a float, an int and a text column.
+MIXED = ("float", "int", "text")
+# Which rows are missing: none, every seventh, or every row.
+MISSING = {"none": "np.zeros(N, dtype=bool)", "some": "np.arange(N) % 7 == 3", "all": "np.ones(N, dtype=bool)"}
+# The row labels of an index export: a range, ints, text and instants.
+INDEXES = {
+    "range": None,
+    "int": ("np.arange(N) * 3 + (1 << 31)", "pa.int64()"),
+    "text": ("np.array(['%012d' % i for i in range(N)], dtype=object)", "pa.string()"),
+    "datetime": ("np.arange(N) * 60_000_000_000", "pa.timestamp('ns')"),
+}
+
+
+def _catalog(owner: str) -> list[str]:
+    cls = getattr(volas, owner)
+    return list(cls._export_catalog()) if hasattr(cls, "_export_catalog") else []
+
+
+CATALOG = {owner: _catalog(owner) for owner in ("Series", "DataFrame", "Row")}
+
+
+def _cases():
+    # A Row's exports hold a cell per column, far below a page: they are
+    # checked against their plan by test_export_allocation.
+    for owner, names in CATALOG.items():
+        if owner == "Row":
+            continue
+        for name in names:
+            if name == "index":
+                yield from ((owner, name, labels, "none", False) for labels in INDEXES)
+                continue
+            kinds = [*KINDS, "mixed"] if owner == "DataFrame" and not name.startswith("exec") else list(KINDS)
+            for kind, missing in itertools.product(kinds, MISSING):
+                for filled in (False, True) if name in FILLED else (False,):
+                    yield owner, name, kind, missing, filled
+
+
+CASES = list(_cases())
+
+
+@pytest.fixture(scope="module")
+def table_file(tmp_path_factory):
+    """``path(columns, missing, index)``: an Arrow IPC file another process
+    wrote, holding ``ROWS`` cells of each kind in ``columns`` (named ``x``,
+    ``y``, ...) with ``missing`` rows missing, and an ``index`` key column
+    ``k``; each case copies it into memory it owns before its interval, so
+    building it never counts."""
+    files = {}
+
+    def path(columns: tuple[str, ...], missing: str, index: str) -> str:
+        key = (columns, missing, index)
+        if key not in files:
+            target = tmp_path_factory.mktemp("tables") / f"{len(files)}.arrow"
+            fields = [
+                f"{name!r}: pa.array({KINDS[kind][0]}, type={KINDS[kind][1]}, mask={MISSING[missing]})"
+                for name, kind in zip("xyz", columns)
+            ]
+            if INDEXES[index] is not None:
+                fields.append(f"'k': pa.array({INDEXES[index][0]}, type={INDEXES[index][1]})")
+            run_child(textwrap.dedent(f"""
+                import numpy as np, pyarrow as pa
+                N = {max(ROWS_OF.get(kind, ROWS) for kind in columns)}
+                table = pa.table({{{", ".join(fields)}}})
+                with pa.OSFile({str(target)!r}, "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+                    writer.write_table(table)
+            """))
+            files[key] = str(target)
+        return files[key]
+
+    return path
+
+
+def _measure(owner: str, name: str, kind: str, missing: str, filled: bool, path: str, labels: str = "range") -> dict:
+    """Run one export in a fresh interpreter: its plan (or the error the plan
+    raises), then the export's own error or the most it holds at once."""
+    index = kind if name == "index" else labels
+    fill = KINDS.get(kind, KINDS["float"])[2] if filled else None
+    statement = STATEMENTS[(owner, name)]
+    frame = "volas.DataFrame.from_arrow(table, copy=True)"
+    if index != "range":
+        frame += ".set_index('k')"
+    setup = f"o = {frame}" if owner == "DataFrame" else f"o = {frame}['x']"
+    plan_kwargs = dict(PLAN_ARGUMENTS.get(name, {}))
+    if name in TYPED:
+        plan_kwargs["dtype"] = DTYPES[kind]
+    out = run_measuring_child(textwrap.dedent(f"""
+        import gc, json, numpy as np, pyarrow as pa, volas
+        # The input is copied into memory the child owns, and the mapped
+        # file released: its pages never count.
+        with pa.memory_map({path!r}) as source:
+            table = pa.ipc.open_file(source).read_all()
+            {setup}
+            del table
+        DTYPE = {DTYPES.get(kind)!r}
+        kw = {{}} if {fill!r} is None else {{"na_value": {fill}}}
+        result = {{}}
+        try:
+            result["plan"] = o._export_plan({name!r}, **kw, **{plan_kwargs!r})
+        except Exception as error:
+            result["plan_error"] = type(error).__name__
+        small = o.iloc[0:2]
+        def run(o):
+            return {statement}
+        try:
+            run(small)
+        except Exception:
+            pass
+        gc.collect()
+        gc.disable()
+        with measure_interval() as measurement:
+            try:
+                out = run(o)
+            except Exception as error:
+                result["error"] = type(error).__name__
+        print(json.dumps({{**result, **measurement}}))
+    """))
+    return json.loads(out.splitlines()[-1])
+
+
+@pytest.mark.parametrize(("owner", "name", "kind", "missing", "filled"), CASES)
+def test_an_export_holds_what_its_plan_lists(table_file, owner, name, kind, missing, filled):
+    assert (owner, name) in STATEMENTS, f"catalog export {owner}.{name} has no statement in this test"
+    if name == "index":
+        path = table_file(("float",), "none", kind)
+    else:
+        path = table_file(MIXED if kind == "mixed" else (kind, kind), missing, "range")
+    result = _measure(owner, name, kind, missing, filled, path)
+    if "peak_error" in result:
+        required_interval_peak(result)
+    if "plan_error" in result or "error" in result:
+        # A plan names the export's own refusal, and only that.
+        assert result.get("plan_error") == result.get("error"), result
+        return
+    peak = required_interval_peak(result)
+    plan = result["plan"]
+    # A dict's plan holds every table it replaced, which the allocator may or
+    # may not keep resident: only the upper bound applies.
+    held = peak <= plan * 1.01 if name == "to_dict" else within_plan(peak, plan)
+    assert held, f"{owner}.{name} {kind} {missing} filled={filled}: plan {plan} peak {peak} ratio {peak / plan:.4f}"
+
+
+# The exports that box each row's label beside its value, on every kind of
+# index: a label is priced as the export boxes it.
+@pytest.mark.parametrize("labels", [labels for labels in INDEXES if labels != "range"])
+@pytest.mark.parametrize("name", ["items", "to_dict"])
+def test_a_labelled_export_holds_what_its_plan_lists(table_file, name, labels):
+    result = _measure("Series", name, "float", "none", False, table_file(("float",), "none", labels), labels)
+    peak = required_interval_peak(result)
+    plan = result["plan"]
+    held = peak <= plan * 1.01 if name == "to_dict" else within_plan(peak, plan)
+    assert held, f"Series.{name} on a {labels} index: plan {plan} peak {peak} ratio {peak / plan:.4f}"
+
+
+# The public members of each owner that export its values (the manifest's
+# "conversion and interchange" members, and the materializing ``items``,
+# ``to_dict``, ``index`` and ``exec``; a Row's ``to_numpy`` and ``to_dict``):
+# each is a catalog export, for every dtype it takes, or states why it has no
+# plan. A new export is neither until it is added to the catalog.
+ENTRY_POINTS = {
+    "Series": {
+        "to_list": "to_list", "items": "items", "to_dict": "to_dict", "index": "index",
+        "to_numpy": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
+        "__array__": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
+        "astype": "exempt: a column operation, admitted by the core's column-op plan",
+        "to_pandas": ("to_pandas", "to_pandas_nullable"),
+        "to_arrow": "exempt: hands the column to pyarrow without a copy",
+        "from_arrow": "exempt: an import",
+        "__arrow_c_array__": "exempt: borrows the column's buffers",
+        "__arrow_c_schema__": "exempt: a schema capsule",
+        "__dlpack__": "exempt: borrows the column, or its own admitted copy",
+        "__dlpack_device__": "exempt: no buffer",
+    },
+    "DataFrame": {
+        "index": "index", "exec": ("exec", "exec_object", "exec_dtype"),
+        "to_numpy": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
+        "__array__": ("to_numpy", "to_numpy_object", "to_numpy_dtype"),
+        "astype": "exempt: a column operation, admitted by the core's column-op plan",
+        "fill_into": "exempt: writes into the caller's array",
+        "to_pandas": ("to_pandas", "to_pandas_nullable"),
+        "to_csv": "exempt: text, admitted by its own byte count",
+        "to_arrow": "exempt: hands the frame to pyarrow without a copy",
+        "from_arrow": "exempt: an import",
+        "from_pandas": "exempt: an import",
+        "__arrow_c_stream__": "exempt: borrows the frame's buffers",
+    },
+    "Row": {
+        "to_numpy": "to_numpy", "to_dict": "to_dict",
+        "items": "exempt: a mapping view over the row's cells",
+    },
+}
+
+
+@pytest.mark.parametrize("owner", ["Series", "DataFrame", "Row"])
+def test_the_catalog_covers_every_export(owner):
+    from .test_audit_manifest import CLASSIFICATION
+
+    exports = {m for m, subject in CLASSIFICATION[owner].items() if subject == "conversion and interchange"}
+    if owner == "Row":
+        # A Row's members are audited as one subject; its materializing ones.
+        exports = {"to_numpy", "to_dict"} & set(CLASSIFICATION[owner])
+    entries = ENTRY_POINTS[owner]
+    assert exports | ({"items", "to_dict", "index", "exec"} & set(CLASSIFICATION[owner])) == set(entries), (
+        "an export member is neither in the plan catalog nor exempt"
+    )
+    planned = {
+        name for target in entries.values() if not str(target).startswith("exempt")
+        for name in ((target,) if isinstance(target, str) else target)
+    }
+    assert planned == set(CATALOG[owner]) == {name for o, name in STATEMENTS if o == owner}
+
+
+def test_a_plan_names_only_a_catalog_export():
+    import numpy as np
+
+    s = volas.DataFrame({"x": np.array([0.5, np.nan, 2.5])})["x"]
+    df = volas.DataFrame({"x": np.array([0.5, np.nan, 2.5])})
+    for owner, export, kwargs in [
+        (s, "to_numpy_objects", {}), (df, "to_list", {}), (s, "to_list", {"na_value": 0}),
+        (s, "index", {"na_value": 0}), (df, "exec", {}), (s, "to_numpy", {"directive": "x"}),
+    ]:
+        with pytest.raises((ValueError, TypeError)):
+            owner._export_plan(export, **kwargs)
+    # A fill changes a plan only where a cell is missing.
+    assert s._export_plan("to_numpy", na_value=0) > s._export_plan("to_numpy")
+    full = volas.DataFrame({"x": np.array([0.5, 1.5])})
+    assert full._export_plan("to_numpy_object", na_value=0) == full._export_plan("to_numpy_object")
+
+
+def test_an_export_reads_the_allocator_at_every_admission():
+    # A first export prices pymalloc; tracemalloc started afterwards wraps the
+    # allocator in hooks the model does not know, so the next export refuses.
+    out = run_child(textwrap.dedent("""
+        import tracemalloc, numpy as np, volas
+        s = volas.DataFrame({"x": np.arange(1000) * 0.5})["x"]
+        s.to_list()
+        tracemalloc.start()
+        for export in ("s.to_list()", "s.items()", "s.to_dict()", "s.to_numpy(dtype='object')", "s.index"):
+            try:
+                eval(export)
+            except RuntimeError as error:
+                print(export, "RuntimeError", error)
+            else:
+                print(export, "admitted")
+        tracemalloc.stop()
+        s.to_list()
+        print("stopped admitted")
+    """))
+    lines = out.splitlines()
+    for line in lines[:4]:
+        assert "RuntimeError cannot price Python objects from the interpreter's custom allocator" in line, out
+    # A range index exports native ints: no object is priced.
+    assert lines[4] == "s.index admitted" and lines[5] == "stopped admitted", out

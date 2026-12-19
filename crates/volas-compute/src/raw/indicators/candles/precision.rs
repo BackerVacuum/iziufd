@@ -1,0 +1,81 @@
+//! Extended-exponent candle geometry. An overflowing body or range must still be
+//! available to a later comparison, average, or penetration calculation.
+use super::*;
+use std::ops::{Add, Div, Mul, Sub};
+use volas_numeric::wide::{wide_mean, Wide};
+
+pub(super) trait Price:
+    Copy + PartialOrd + Add<Output = Self> + Sub<Output = Self>
+    + Mul<f64, Output = Self> + Div<f64, Output = Self>
+{
+    const NAN: Self;
+
+    fn abs(self) -> Self;
+    fn min(self, other: Self) -> Self;
+    fn max(self, other: Self) -> Self;
+    fn range_mean(range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], origin: usize) -> Vec<Self>;
+    fn candle_mean(setting: Setting, bars: [&[Self]; 4], i: usize) -> Self;
+}
+
+volas_numeric::fma_dispatch! {
+fn plain_candle_mean(s: Setting, bars: [&[f64]; 4], i: usize) -> f64 {
+    let [o, h, l, c] = bars;
+    let terms = (i - s.avg_period..i).map(|row| range_at(s.range, o, h, l, c, row));
+    let count = s.avg_period as f64;
+    if terms.clone().all(f64::is_finite) {
+        let sum = Csum::of(terms.clone());
+        volas_numeric::algebra::mean(&sum, count, || terms.map(|x| (1.0, x)))
+    } else {
+        terms.sum::<f64>() / count
+    }
+}
+}
+
+impl Price for f64 {
+    const NAN: Self = f64::NAN;
+
+    #[inline(always)]
+    fn abs(self) -> Self { self.abs() }
+
+    #[inline(always)]
+    fn min(self, other: Self) -> Self { self.min(other) }
+
+    #[inline(always)]
+    fn max(self, other: Self) -> Self { self.max(other) }
+
+    #[inline(always)]
+    fn range_mean(range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], origin: usize) -> Vec<Self> {
+        super::range_mean(range, p, o, h, l, c, origin)
+    }
+
+    #[inline(always)]
+    fn candle_mean(setting: Setting, bars: [&[Self]; 4], i: usize) -> Self {
+        plain_candle_mean(setting, bars, i)
+    }
+}
+
+impl Price for Wide {
+    const NAN: Self = Wide::NAN;
+
+    fn abs(self) -> Self { Wide::abs(self) }
+
+    fn min(self, other: Self) -> Self { Wide::min(self, other) }
+
+    fn max(self, other: Self) -> Self { Wide::max(self, other) }
+
+    fn range_mean(range: RangeType, p: usize, o: &[Self], h: &[Self], l: &[Self], c: &[Self], _: usize) -> Vec<Self> {
+        let r = |i| range_at(range, o, h, l, c, i);
+        if p == 0 {
+            return (0..c.len()).map(r).collect();
+        }
+        let warm = (p - 1).min(c.len());
+        let mut mean = Vec::with_capacity(c.len());
+        mean.resize(warm, Self::NAN);
+        mean.extend((warm..c.len()).map(|i| wide_mean((i + 1 - p..=i).map(r), p)));
+        mean
+    }
+
+    fn candle_mean(s: Setting, [o, h, l, c]: [&[Self]; 4], i: usize) -> Self {
+        wide_mean((i - s.avg_period..i).map(|j| range_at(s.range, o, h, l, c, j)), s.avg_period)
+    }
+}

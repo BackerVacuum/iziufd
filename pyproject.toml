@@ -1,0 +1,151 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[build-system]
+requires = ["maturin==1.13.3"]
+build-backend = "maturin"
+
+[project]
+name = 'volas'
+dynamic = ["version"]
+description = 'High-performance, Rust-backed columnar kernel for stock / candlestick (OHLCV) time-series data.'
+readme = 'README.md'
+authors = [
+  { name = 'Kael Zhang', email = 'i+pypi@kael.me' }
+]
+license = 'MIT'
+license-files = ['LICENSE', 'THIRD-PARTY-LICENSES.txt']
+keywords = [
+  'technical-analysis',
+  'technical-indicators',
+  'algorithmic-trading',
+  'quantitative-finance',
+  'ohlcv',
+  'candlestick',
+  'ta-lib',
+  'pandas',
+  'rust',
+  'python-extension',
+  'stock-indicators',
+  'backtesting',
+  'numpy',
+  'pytorch'
+]
+# Supported CPython ABIs, bounded by the locked pyo3-ffi release.
+requires-python = '>=3.11,<3.16'
+dependencies = [
+  "numpy>=2.0.0",
+  "tzdata"
+]
+classifiers = [
+    'Programming Language :: Python',
+    'Programming Language :: Python :: 3.11',
+    'Programming Language :: Python :: 3.12',
+    'Programming Language :: Python :: 3.13',
+    'Programming Language :: Python :: 3.14',
+    'Programming Language :: Python :: 3.15',
+    'Programming Language :: Rust',
+    'Programming Language :: Python :: Implementation :: CPython',
+    'Natural Language :: English',
+    'Intended Audience :: Developers',
+    'Intended Audience :: Financial and Insurance Industry',
+    'Operating System :: MacOS',
+    'Operating System :: Microsoft :: Windows',
+    'Operating System :: POSIX :: Linux',
+    'Development Status :: 4 - Beta',
+    'Topic :: Office/Business :: Financial :: Investment',
+    'Topic :: Scientific/Engineering :: Information Analysis',
+    'Topic :: Software Development :: Libraries :: Python Modules'
+]
+
+[project.urls]
+Homepage = "https://github.com/kaelzhang/volas"
+Repository = "https://github.com/kaelzhang/volas"
+Issues = "https://github.com/kaelzhang/volas/issues"
+Benchmark = "https://volas.ost.ai/"
+Changelog = "https://github.com/kaelzhang/volas/blob/main/docs/migration-3-to-4.md"
+
+# Development dependency groups (PEP 735): they are not part of the published
+# package metadata, so installing volas never offers them as extras.
+[dependency-groups]
+# `dev` is everything the *test* suite needs -- this is all CI installs. It
+# includes pandas / stock-pandas because the parity tests use them as oracles;
+# they are test-time only, NOT runtime dependencies (volas is pandas-independent).
+dev = [
+  "coverage==7.14.1",
+  "ruff",
+  "pytest",
+  "pytest-cov",
+  "pytest-benchmark",
+  # The release-workflow test parses .github/workflows/release.yml.
+  "pyyaml",
+  # Test-time oracles: the parity tests compare volas against pandas / stock-pandas
+  # and TA-Lib. The `TA-Lib` wheel bundles the TA-Lib C library, so no separate
+  # system install is needed in CI.
+  #
+  # Oracles are PINNED to the verified stream: a
+  # silently-newer oracle changes the expected answers and turns CI red (or worse,
+  # silently moves the contract) without any code change. Upgrading an oracle is an
+  # explicit maintenance commit that re-runs the full suite and updates snapshots,
+  # waivers, and docs together. pandas, stock-pandas and TA-Lib are pinned to the EXACT builds
+  # the suite is validated against (`==`, not a range): this extra is the single
+  # source `make install`, `make benchmark` and every CI job install from.
+  "pandas==3.0.3",
+  "stock-pandas==5.4.3",
+  "TA-Lib==0.6.8",
+  # pyarrow is a TEST-time consumer (not a runtime dependency): it exercises the
+  # Arrow / DLPack FFI glue (arrow.rs / dlpack.rs) so CI runs those unsafe paths
+  # instead of skipping them via `importorskip`.
+  "pyarrow>=15",
+  # Stateful property testing for the differential harness (test/harness/): random
+  # op sequences checked against an independent event-ledger oracle. Pinned exactly
+  # like the oracles: a newer Hypothesis changes the generated example stream (the
+  # short derandomized profile `make test` runs), so an upgrade is an explicit commit.
+  "hypothesis==6.169.0",
+  "numpy>=2.0.0",
+  "mypy==2.1.0",
+  "pyright==1.1.410",
+]
+# `benchmark` is the extra comparison libraries used ONLY by the benchmark, never
+# by the test suite. Principle: a library needed only at benchmark time belongs
+# here, so CI test runs stay lean (`--group dev`) while benchmarking installs
+# `--group dev --group benchmark`. The harness skips any of these that is not importable, so
+# the group is effectively optional.
+benchmark = [
+  "polars>=1.0",
+  "pandas-ta>=0.4",
+]
+
+[tool.maturin]
+# Build the volas-python workspace crate (the `volas_rs` extension module)
+manifest-path = "crates/volas-python/Cargo.toml"
+module-name = "volas_rs"
+binding = "pyo3"
+# Pure-Python package to include alongside the compiled module
+python-packages = ["volas"]
+# maturin ships the hand-written stub `volas_rs.pyi` in the wheel as
+# `volas_rs/__init__.pyi` with its PEP 561 marker, so type checkers see the full API.
+# The private Timestamp declarations and `volas/py.typed` travel with
+# `python-packages`. The sdist includes the extension stub and Rust toolchain pin.
+include = [
+  { path = "volas_rs.pyi", format = "sdist" },
+  { path = "rust-toolchain.toml", format = "sdist" },
+]
+
+[tool.mypy]
+warn_return_any = true
+ignore_missing_imports = true
+no_implicit_optional = true
+strict_optional = true
+
+[tool.ruff.lint]
+# The gated rule set, stated explicitly (pycodestyle errors + pyflakes). Ruff's
+# built-in default changed in 0.16 to a much broader curated set; relying on the
+# implicit default lets an unpinned ruff upgrade silently change what CI gates on.
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# Test-only style exemptions (the volas package itself is fully strict):
+# E741 — `l` is the industry-standard OHLC low alongside o/h/c in fixtures
+#        and parity helpers; renaming it degrades, not improves, readability.
+# E731 — oracle/parity tables bind small lambdas by name on purpose.
+# E702 — compact one-line assertion pairs in generated parity sweeps.
+"test/*" = ["E741", "E731", "E702"]

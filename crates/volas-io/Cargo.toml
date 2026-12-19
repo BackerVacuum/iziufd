@@ -1,0 +1,15 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "volas-io"
+description = "File readers (CSV) for volas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+volas-core = { workspace = true }
+csv-core = "0.1.13"

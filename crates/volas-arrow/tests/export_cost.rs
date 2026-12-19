@@ -1,0 +1,119 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+//! A known dense buffer exports in constant space, sharing its data.
+#[path = "support/allocation.rs"]
+mod allocation;
+use volas_core::{Column, DType};
+
+#[test]
+fn stream_export_reuses_shared_boolean_value_and_null_bitmaps() {
+    use arrow_array::ffi_stream::ArrowArrayStreamReader;
+    use arrow_array::cast::AsArray;
+    use volas_core::Validity;
+
+    let bools = || {
+        Column::bool_with(vec![true, false], Validity::from_valid_iter(2, [true, false]).unwrap()).unwrap()
+    };
+    let shared = bools();
+    let names = ["first".into(), "alias".into(), "separate".into()];
+    let stream = volas_arrow::columns_to_c_stream(&names, &[shared.clone(), shared, bools()]).unwrap();
+    let batch = ArrowArrayStreamReader::try_new(stream).unwrap().next().unwrap().unwrap();
+    let bitmaps = |i| {
+        use arrow_array::Array;
+        let array = batch.column(i).as_boolean();
+        (array.values().inner().as_ptr(), array.nulls().unwrap().buffer().as_ptr())
+    };
+    assert_eq!(bitmaps(0), bitmaps(1));
+    assert_ne!(bitmaps(0), bitmaps(2));
+}
+
+#[test]
+fn c_data_float_export_keeps_values_and_owner() {
+    for dtype in [DType::F64, DType::F32] {
+        for values in [vec![-0., f64::INFINITY, f64::NEG_INFINITY], vec![1., f64::NAN, 3.]] {
+            let expected = Column::f64(values.clone()).astype(volas_core::CastTarget::DType(dtype)).unwrap();
+            let col = Column::f64(values).astype(volas_core::CastTarget::DType(dtype)).unwrap();
+            let (array, schema) = volas_arrow::column_to_c_data(&col).unwrap();
+            drop(col);
+            // SAFETY: the fresh C-Data pair owns its buffers even after the source drops.
+            let back = unsafe { volas_arrow::column_from_c_data(array, &schema) }.unwrap();
+            assert!(back.equals(&expected));
+            assert_eq!(back.get_f64(0).to_bits(), expected.get_f64(0).to_bits());
+            assert_eq!(back.has_nan(), expected.has_nan());
+        }
+    }
+}
+
+#[test]
+fn dense_float_export_does_not_allocate_a_bitmap() {
+    for dtype in [DType::F64, DType::F32] {
+        let c = Column::f64(vec![1.; 100_000]).astype(volas_core::CastTarget::DType(dtype)).unwrap();
+        assert!(!c.has_nan());
+        let (array, _, bytes) = allocation::measure(|| volas_arrow::column_to_arrow(&c).unwrap());
+        assert_eq!(array.null_count(), 0);
+        assert!(array.nulls().is_none());
+        assert!(bytes < 1024, "{dtype}: {bytes} bytes");
+        let (direct, calls, bytes) = allocation::measure(|| volas_arrow::column_to_c_data(&c));
+        let (indirect, old_calls, old_bytes) = allocation::measure(|| {
+            arrow_array::ffi::to_ffi(&volas_arrow::column_to_arrow(&c).unwrap().to_data())
+        });
+        assert!(direct.is_ok() && indirect.is_ok());
+        assert_eq!(calls + 1, old_calls);
+        assert!(bytes < old_bytes);
+    }
+}
+
+#[test]
+fn unknown_and_foreign_nan_facts_are_conservative() {
+    use std::{
+        ptr::NonNull,
+        sync::Arc,
+    };
+    use volas_core::Buffer;
+    let owned = Column::f64(vec![-0., 1.]);
+    assert_eq!(owned.known_has_nan(), None);
+    assert_eq!(volas_arrow::column_to_arrow(&owned).unwrap().null_count(), 0);
+    assert_eq!(owned.known_has_nan(), Some(false));
+    let memory = Arc::new(vec![-0f64, f64::NAN]);
+    let ptr = NonNull::new(memory.as_ptr() as *mut f64).unwrap();
+    // SAFETY: the guard owns an immutable allocation for the entire borrow lifetime.
+    let c = Column::from_f64_buffer(unsafe { Buffer::from_foreign(ptr, 2, memory.clone()) });
+    assert_eq!(volas_arrow::column_to_arrow(&c).unwrap().null_count(), 1);
+    assert_eq!(c.known_has_nan(), None);
+    let a = volas_arrow::column_to_arrow(&c).unwrap();
+    assert_eq!(a.null_count(), 1);
+    assert!(a.is_null(1));
+    drop(a);
+    assert_eq!(c.known_has_nan(), None);
+    let filled = c.fillna(7.).unwrap();
+    assert_eq!(filled.as_f64().unwrap()[0].to_bits(), (-0f64).to_bits());
+    assert_eq!(filled.as_f64().unwrap()[1], 7.);
+    assert_eq!(volas_arrow::column_to_arrow(&c).unwrap().null_count(), 1);
+    assert_eq!(c.fillna(7.).unwrap().get_f64(1), 7.);
+    assert_eq!(c.known_has_nan(), None);
+}
+
+/// `__arrow_c_schema__` describes a column by its dtype: no scan of the values for
+/// missing cells and no repack, whatever the column holds — the same type the data
+/// export carries.
+#[test]
+fn the_c_schema_is_read_from_the_dtype_alone() {
+    use volas_core::{Buffer, StrBuffer, Validity};
+    let n = 100_000;
+    let missing_every_other = || Validity::from_valid_iter(n, (0..n).map(|i| i % 2 == 0)).unwrap();
+    let columns = [
+        Column::f64((0..n).map(|i| if i % 2 == 0 { f64::NAN } else { 1. }).collect()),
+        Column::f64(vec![f64::NAN; n]).astype(volas_core::CastTarget::DType(DType::F32)).unwrap(),
+        Column::from_bool_buffer(Buffer::from_vec(vec![true; n]), missing_every_other()).unwrap(),
+        Column::i64_with(vec![1; n], missing_every_other()).unwrap(),
+        Column::i64_with(vec![1; n], missing_every_other()).unwrap().astype(volas_core::CastTarget::DType(DType::I32)).unwrap(),
+        Column::from_datetime_buffer(Buffer::from_vec(vec![i64::MIN; n])),
+        Column::from_str_buffer(StrBuffer::from_vec(vec!["a".to_string(); n]), missing_every_other()).unwrap(),
+    ];
+    assert_eq!(columns.iter().map(Column::dtype).collect::<Vec<_>>(), DType::ALL);
+    for col in &columns {
+        let (schema, _, bytes) = allocation::measure(|| volas_arrow::column_to_c_schema(col));
+        assert!(bytes < 1024, "{}: {bytes} bytes", col.dtype());
+        let described = arrow_schema::DataType::try_from(&schema.unwrap()).unwrap();
+        assert_eq!(&described, volas_arrow::column_to_arrow(col).unwrap().data_type());
+    }
+}

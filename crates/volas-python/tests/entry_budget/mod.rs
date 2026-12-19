@@ -1,0 +1,357 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+//! Observe entry-point work through buffer facts and the allocator, without hooks.
+#[path = "../../../volas-core/tests/support/allocation.rs"]
+mod allocation;
+pub(crate) use allocation::refuse_next_layout;
+
+mod numpy_import;
+
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyModule};
+use volas_core::{Column, ColumnView};
+
+use crate::{columns_to_numpy_with, PyDataFrame};
+
+unsafe extern "C" {
+    fn budget_initialize_python();
+}
+
+pub(crate) fn initialize() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| unsafe { budget_initialize_python() });
+    Python::attach(|py| {
+        let sys = py.import("sys").unwrap();
+        for (attribute, variable) in [
+            ("prefix", "VOLAS_BUDGET_PREFIX"),
+            ("executable", "VOLAS_BUDGET_EXECUTABLE"),
+            ("exec_prefix", "VOLAS_BUDGET_EXEC_PREFIX"),
+            ("base_prefix", "VOLAS_BUDGET_BASE_PREFIX"),
+            ("base_exec_prefix", "VOLAS_BUDGET_BASE_EXEC_PREFIX"),
+        ] {
+            assert_eq!(
+                sys.getattr(attribute).unwrap().extract::<String>().unwrap(),
+                std::env::var(variable).unwrap(),
+                "selected Python {attribute}"
+            );
+        }
+        let origin = py
+            .import("numpy")
+            .unwrap()
+            .getattr("__file__")
+            .unwrap()
+            .extract::<String>()
+            .unwrap();
+        assert_eq!(
+            std::path::Path::new(&origin).canonicalize().unwrap(),
+            std::path::Path::new(&std::env::var("VOLAS_BUDGET_NUMPY").unwrap())
+                .canonicalize()
+                .unwrap(),
+            "selected NumPy origin"
+        );
+        eprintln!(
+            "embedded prefix={}, numpy={origin}",
+            sys.getattr("prefix").unwrap()
+        );
+    });
+}
+
+#[test]
+fn explicit_export_queries_missing_only_when_needed() {
+    initialize();
+    Python::attach(|py| {
+        crate::volas_rs(&PyModule::new(py, "volas_rs").unwrap()).unwrap();
+        for frame in [false, true] {
+            for dtype in [
+                "float64",
+                "datetime64[ns]",
+                "timedelta64[ns]",
+                "U",
+                "object",
+            ] {
+                for filled in [false, true] {
+                    for nan in [false, true] {
+                        // A fresh owned buffer starts with an unknown NaN fact.
+                        // has_missing learns that fact; copying/converting values does not.
+                        let col = Column::f64(vec![1., if nan { f64::NAN } else { 2. }, 3.]);
+                        let ColumnView::F64(values) = col.view() else {
+                            unreachable!()
+                        };
+                        assert_eq!(values.known_has_nan(), None);
+                        let fill = 0i64.into_pyobject(py).unwrap().into_any();
+                        let output = columns_to_numpy_with(
+                            py,
+                            std::slice::from_ref(&col),
+                            3,
+                            pyo3::types::PyString::new(py, dtype).as_any(),
+                            filled.then_some(&fill),
+                            frame,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            output.getattr("size").unwrap().extract::<usize>().unwrap(),
+                            3
+                        );
+                        assert_eq!(
+                            values.known_has_nan(),
+                            filled.then_some(nan),
+                            "frame={frame}, dtype={dtype}, filled={filled}, nan={nan}",
+                        );
+                    }
+                }
+            }
+            for filled in [false, true] {
+                for missing in [false, true] {
+                    let col = Column::datetime(vec![1, if missing { i64::MIN } else { 2 }, 3]);
+                    let fill = 0i64.into_pyobject(py).unwrap().into_any();
+                    for dtype in ["float64", "datetime64[ns]", "timedelta64[ns]", "U", "object"] {
+                        let out = columns_to_numpy_with(
+                            py,
+                            std::slice::from_ref(&col),
+                            3,
+                            pyo3::types::PyString::new(py, dtype).as_any(),
+                            filled.then_some(&fill),
+                            frame,
+                        )
+                        .unwrap();
+                        assert_eq!(out.getattr("size").unwrap().extract::<usize>().unwrap(), 3);
+                    }
+                }
+            }
+            // Positive control: an integer target needs the query even without a fill.
+            let col = Column::f64(vec![1., f64::NAN, 3.]);
+            let result =
+                columns_to_numpy_with(py, std::slice::from_ref(&col), 3, pyo3::types::PyString::new(py, "int64").as_any(), None, frame);
+            assert!(result.unwrap_err().to_string().contains("missing"));
+            let ColumnView::F64(values) = col.view() else {
+                unreachable!()
+            };
+            assert_eq!(values.known_has_nan(), Some(true));
+        }
+    });
+}
+
+#[test]
+fn no_override_constructor_takes_one_snapshot() {
+    initialize();
+    Python::attach(|py| {
+        let module = PyModule::new(py, "volas_rs").unwrap();
+        crate::volas_rs(&module).unwrap();
+        let scope = PyDict::new(py);
+        scope
+            .set_item("DataFrame", module.getattr("DataFrame").unwrap())
+            .unwrap();
+        py.run(c"import numpy as np", Some(&scope), None).unwrap();
+        for kind in ["plain", "window", "tf", "stale"] {
+            scope.set_item("kind", kind).unwrap();
+            py.run(
+                c"
+source = DataFrame({'close': [1., 2., 3.],
+    'time': np.array([1, 'NaT', 3], dtype='datetime64[ns]')},
+    index=np.array([0, 60, 120], dtype='datetime64[s]'),
+    time_frame='1m' if kind == 'tf' else None,
+    window=2 if kind == 'window' else None,
+    max_lookback=['ema:2'] if kind == 'window' else None)
+source['ema:2']
+if kind == 'stale':
+    source.append(DataFrame({'close': [4.],
+        'time': np.array([4], dtype='datetime64[ns]')},
+        index=np.array([180], dtype='datetime64[s]')))
+",
+                Some(&scope),
+                None,
+            )
+            .unwrap();
+            let source = scope.get_item("source").unwrap().unwrap();
+            let source: Bound<'_, PyDataFrame> = source.cast_into().unwrap();
+            let (reference, calls, bytes) = allocation::measure(|| {
+                source
+                    .as_any()
+                    .extract::<PyRefMut<PyDataFrame>>()
+                    .unwrap()
+                    .copy().unwrap()
+            });
+            assert!(
+                calls > 0 && bytes > 0,
+                "the fixture must observe snapshot work"
+            );
+            let (_, twice_calls, twice_bytes) = allocation::measure(|| {
+                let source = source.as_any().extract::<PyRefMut<PyDataFrame>>().unwrap();
+                (source.copy().unwrap(), source.copy().unwrap())
+            });
+            assert!(
+                twice_calls > calls && twice_bytes > bytes,
+                "two snapshots must cost more"
+            );
+            let (copied, actual_calls, actual_bytes) = allocation::measure(|| {
+                PyDataFrame::new(source.as_any(), None, None, None, None, None, None, None).unwrap()
+            });
+            assert_eq!((actual_calls, actual_bytes), (calls, bytes), "kind={kind}");
+            eprintln!("{kind}: copy=({calls}, {bytes}), constructor=({actual_calls}, {actual_bytes}), two copies=({twice_calls}, {twice_bytes})");
+            assert_eq!(copied.inner.names(), reference.inner.names());
+            assert_eq!(copied.inner.height(), reference.inner.height());
+        }
+    });
+}
+
+#[test]
+fn fill_into_allocates_only_the_numpy_borrow() {
+    initialize();
+    Python::attach(|py| {
+        let module = PyModule::new(py, "volas_rs").unwrap();
+        crate::volas_rs(&module).unwrap();
+        let scope = PyDict::new(py);
+        scope.set_item("DataFrame", module.getattr("DataFrame").unwrap()).unwrap();
+        py.run(
+            c"
+import numpy as np
+
+def make_case(source, dest, windowed, rows, width):
+    names = [f'x{i}' for i in range(width)]
+    values = np.ones(rows, dtype=source)
+    window = rows // 2 if windowed else None
+    frame = DataFrame(dict.fromkeys(names, values), window=window, max_lookback=window)
+    return frame.fill_into, np.empty((len(frame), width), dtype=dest), names, tuple(names)
+",
+            Some(&scope),
+            None,
+        ).unwrap();
+        let make_case = scope.get_item("make_case").unwrap().unwrap();
+        let mut failures = Vec::new();
+        for source in ["float64", "float32", "int64", "int32", "bool", "datetime64[ns]"] {
+            for dest in ["float32", "float64"] {
+                for windowed in [false, true] {
+                    // Compare the two axes independently, for each column-selection mode.
+                    let mut baseline = [None; 3];
+                    for (rows, width) in [(256, 1), (1024, 1), (256, 8), (1024, 8)] {
+                        let (fill, out, list, tuple) = make_case
+                            .call1((source, dest, windowed, rows, width))
+                            .unwrap()
+                            .extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>, Bound<'_, PyAny>)>()
+                            .unwrap();
+                        let selections = [("default", None), ("list", Some(&list)), ("tuple", Some(&tuple))];
+                        for ((selection, columns), baseline) in selections.into_iter().zip(&mut baseline) {
+                            let args = (&out, columns);
+                            fill.call1(args).unwrap();
+                            let (_, borrow_calls, borrow_bytes) = allocation::measure(|| {
+                                if dest == "float32" {
+                                    drop(crate::numpy_output::numpy_output::<f32>(&out, "out").unwrap().unwrap());
+                                } else {
+                                    drop(crate::numpy_output::numpy_output::<f64>(&out, "out").unwrap().unwrap());
+                                }
+                            });
+                            let (result, calls, bytes) = allocation::measure(|| fill.call1(args));
+                            result.unwrap();
+                            let actual = (calls, bytes);
+                            let borrow = (borrow_calls, borrow_bytes);
+                            let smallest = *baseline.get_or_insert(actual);
+                            let case = format!(
+                                "{source} -> {dest}, windowed={windowed}, input={rows}x{width}, {selection}: {actual:?} (borrow={borrow:?}, smallest={smallest:?})"
+                            );
+                            eprintln!("{case}");
+                            if actual != borrow || actual != smallest {
+                                failures.push(case);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    });
+}
+
+#[test]
+fn unpickle_refusal_allocates_no_payload_buffers() {
+    initialize();
+    Python::attach(|py| {
+        let module = PyModule::new(py, "volas_rs").unwrap();
+        crate::volas_rs(&module).unwrap();
+        let scope = PyDict::new(py);
+        scope.set_item("DataFrame", module.getattr("DataFrame").unwrap()).unwrap();
+        py.run(
+            c"
+import os, numpy as np
+
+big = np.ones(500_000, dtype=np.float64)  # 4 MB shared array
+df = DataFrame({'close': [10.0 + i for i in range(10)]})
+df['ema:3']
+base_st = dict(df.__reduce__()[1][0])
+
+cases = {
+    'state': {
+        **base_st,
+        'computed': [dict(base_st['computed'][0], state=(9, big), state_before_last=None)],
+    },
+    'checkpoint_raw': {
+        **base_st,
+        'computed': [dict(base_st['computed'][0], checkpoint={'at': 5, 'state': None, 'raw': [('close', ('float64', big, None))]})],
+    },
+    'columns_height': {
+        **base_st,
+        'names': ['c0', 'c1'],
+        'columns': [('float64', big, None)] * 2,
+        'computed': [],
+    },
+    'lead_origin_zero': {
+        **base_st,
+        'names': ['close'],
+        'columns': [base_st['columns'][0]],
+        'computed': [],
+        'lead_rows': 500_000,
+        'lead': [('close', ('float64', big, None))],
+    },
+}
+# Over-budget legal wide frame exceeding physical memory via memo sharing.
+host = os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGESIZE')
+n_over = host // (4_000_000 * 8) + 2
+chunk = np.zeros(4_000_000, dtype=np.float64)
+cases['over_budget_columns'] = {
+    **base_st,
+    'names': [f'c{i}' for i in range(n_over)],
+    'columns': [('float64', chunk, None)] * n_over,
+    'index': {'kind': 'range', 'name': None, 'start': 0, 'len': len(chunk)},
+    'computed': [],
+}
+# Zero-column raw warm-up checkpoint whose replay working set exceeds physical memory.
+df_const = DataFrame({'close': [1.0]})
+df_const['ema:5@(1)']
+const_st = dict(df_const.__reduce__()[1][0])
+over_work = host // 16 + 1
+cases['zero_col_checkpoint_raw'] = {
+    **const_st,
+    'origin': over_work,
+    'computed': [dict(
+        const_st['computed'][0],
+        since=0,
+        valid_rows=1,
+        first_present=None,
+        state=None,
+        state_before_last=None,
+        checkpoint={'at': over_work - 1, 'state': None, 'raw_rows': over_work, 'raw': []},
+        lost=None,
+    )],
+}
+",
+            Some(&scope),
+            None,
+        )
+        .unwrap();
+        let cases = scope.get_item("cases").unwrap().unwrap();
+        let cases = cases.cast::<PyDict>().unwrap();
+        for entry in crate::sequence::dict_items(cases) {
+            let (name, payload) = entry.unwrap();
+            let name: String = name.extract().unwrap();
+            let payload = payload.cast::<PyDict>().unwrap();
+            let (result, _calls, bytes) =
+                allocation::measure(|| crate::pickle::_unpickle(py, payload));
+            assert!(result.is_err(), "{name}: expected refusal");
+            // Never copy the 4 MB or 32 MB payload buffers before rejecting.
+            let ceiling = if name == "over_budget_columns" { 2 * 1024 * 1024 } else { 256 * 1024 };
+            assert!(
+                bytes < ceiling,
+                "{name}: refusal allocated {bytes} bytes (ceiling {ceiling})"
+            );
+            eprintln!("unpickle refusal {name}: {bytes} Rust heap bytes");
+        }
+    });
+}

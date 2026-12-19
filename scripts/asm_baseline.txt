@@ -1,0 +1,8 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+# Instruction-level baseline for `make asm-diff` (arch: arm64).
+# <probe> <kind> <count>: exact = numeric kernel (must keep the same instruction count),
+# max = string kernel (must not increase). Refresh only after a reviewed change.
+# The directive's ValueSink SMA is gated by the hot assembly inventory.
+probe_ma exact 244
+probe_ema exact 149
+probe_str_eq_scan max 47

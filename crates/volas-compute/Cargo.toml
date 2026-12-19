@@ -1,0 +1,21 @@
+[package]
+name = "volas-compute"
+readme = "README.md"
+description = "Numeric kernels and technical indicators for volas (pure functions over slices)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+volas-numeric = { workspace = true }
+volas-core = { workspace = true }
+
+[features]
+test-work = []
+
+[dev-dependencies]
+volas-numeric = { workspace = true, features = ["test-work"] }

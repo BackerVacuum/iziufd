@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+/dist
+/build
+/*.html
+
+# Compiled extensions
+*.so
+*.pyd
+*.dll
+
+# Rust
+/target
+
+# Testing / coverage
+/.pytest_cache
+/.coverage
+.coverage.*
+htmlcov/
+.benchmarks
+docs/_build/
+docs/animated_gif/.fonts/
+docs/animated_gif/*.gif
+# llvm-cov coverage artifacts (cargo test doctests scatter these into crate dirs)
+*.profraw
+*.profdata
+
+# Local build experiments
+/work/
+
+# Tooling caches
+/.ruff_cache
+/.mypy_cache
+
+# OS / editor
+.DS_Store
+._*
+.idea/
+.vscode/
+.claude/
+*.swp
+
+# local agent workbench
+.omnipowers/
